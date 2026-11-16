@@ -4,23 +4,18 @@
     python -m app.seed --phone 9360306991 --role manager --create-tables  # fresh Postgres
 
 Login OTPs are per role, not per user: MANAGER_OTP / EXECUTOR_OTP in .env.
-A manager is anyone with an active CAMPAIGN_MANAGER membership, so the manager
-role also gets a placeholder campaign to hold that membership.
+A manager is a user whose User.role is CAMPAIGN_MANAGER (no campaign needed).
 """
 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
-
 from app.auth import get_user_by_phone, resolve_user_role
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine
 from sqlalchemy import text
 
 from app.models import (
-    Campaign,
-    CampaignMember,
     CampaignRole,
     Organization,
     TaskStatus,
@@ -28,7 +23,6 @@ from app.models import (
 )
 
 ORG_NAME = "Experientia Dev"
-SETUP_CAMPAIGN = "Manager setup"
 
 
 def create_postgres_schema() -> None:
@@ -78,24 +72,8 @@ def seed(phone: str, role: str, first_name: str, create_tables: bool = False) ->
             db.flush()
             print(f"[experientia] created user {phone} ({user.id})")
 
-        if role == "manager" and resolve_user_role(db, user) != "manager":
-            campaign = Campaign(
-                organizationId=user.organizationId,
-                name=SETUP_CAMPAIGN,
-                description="Holds the manager membership for a seeded user.",
-                status="ACTIVE",
-                startDate=datetime.utcnow(),
-            )
-            db.add(campaign)
-            db.flush()
-            db.add(
-                CampaignMember(
-                    campaignId=campaign.id,
-                    userId=user.id,
-                    assignedBy=user.id,
-                    role=CampaignRole.CAMPAIGN_MANAGER,
-                )
-            )
+        if role == "manager" and user.role != CampaignRole.CAMPAIGN_MANAGER.value:
+            user.role = CampaignRole.CAMPAIGN_MANAGER.value
             print(f"[experientia] made {phone} a campaign manager")
 
         db.commit()

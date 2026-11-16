@@ -120,6 +120,39 @@ def _ensure_creative_tables() -> None:
 _ensure_creative_tables()
 
 
+def _ensure_user_role_column() -> None:
+    """User.role holds the manager flag (it used to live only on CampaignMember rows).
+
+    When the column is first added, copy existing managers over from their active
+    CAMPAIGN_MANAGER memberships so nobody loses access.
+    """
+    try:
+        have = {c["name"] for c in inspect(engine).get_columns("User")}
+        if "role" in have:
+            return
+        add = (
+            'ALTER TABLE "User" ADD COLUMN "role" TEXT'
+            if settings.is_sqlite
+            else 'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "role" TEXT'
+        )
+        with engine.begin() as conn:
+            conn.execute(text(add))
+            conn.execute(
+                text(
+                    'UPDATE "User" SET "role" = \'CAMPAIGN_MANAGER\' '
+                    'WHERE "role" IS NULL AND "id" IN ('
+                    'SELECT "userId" FROM "CampaignMember" '
+                    'WHERE "role" = \'CAMPAIGN_MANAGER\' AND "active" = TRUE)'
+                )
+            )
+        print("[experientia] added User.role and copied existing managers")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[experientia] User.role column ensure skipped: {exc}")
+
+
+_ensure_user_role_column()
+
+
 def _ensure_creative_task_columns() -> None:
     """Columns added to CreativeTask after it first shipped."""
     columns = {

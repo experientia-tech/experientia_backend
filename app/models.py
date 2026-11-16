@@ -58,6 +58,9 @@ class User(Base):
     firstName: Mapped[str] = mapped_column(Text, nullable=False)
     lastName: Mapped[str] = mapped_column(Text, nullable=False, default="")
     phone: Mapped[str] = mapped_column(Text, nullable=False, index=True)
+    # Org-wide role, independent of any campaign: "CAMPAIGN_MANAGER" for managers,
+    # NULL otherwise (supervisor/executor still come from brand/campaign links).
+    role: Mapped[str | None] = mapped_column(Text, nullable=True)
     isActive: Mapped[bool] = mapped_column(Boolean, default=True)
     lastLoginAt: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     createdAt: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)

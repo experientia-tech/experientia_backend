@@ -108,19 +108,10 @@ def list_team(db: DbSession, user: ManagerUser):
         b.id: b
         for b in db.query(Brand).filter(Brand.organizationId == user.organizationId).all()
     }
-    manager_ids = {
-        m.userId
-        for m in db.query(CampaignMember)
-        .filter(
-            CampaignMember.role == CampaignRole.CAMPAIGN_MANAGER,
-            CampaignMember.active.is_(True),
-        )
-        .all()
-    }
     out: list[TeamMemberOut] = []
     for u in org_users:
         bm = brand_links.get(u.id)
-        if u.id in manager_ids:
+        if u.role == CampaignRole.CAMPAIGN_MANAGER.value:
             role = "manager"
             brand_id = None
             brand_name = None

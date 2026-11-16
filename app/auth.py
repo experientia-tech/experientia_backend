@@ -53,16 +53,8 @@ def verify_login_otp(db: Session, user: User, otp: str) -> None:
 
 
 def user_is_manager(db: Session, user: User) -> bool:
-    return (
-        db.query(CampaignMember)
-        .filter(
-            CampaignMember.userId == user.id,
-            CampaignMember.active.is_(True),
-            CampaignMember.role == CampaignRole.CAMPAIGN_MANAGER,
-        )
-        .first()
-        is not None
-    )
+    """Managers are marked on the user row, so deleting campaigns never demotes them."""
+    return user.role == CampaignRole.CAMPAIGN_MANAGER.value
 
 
 def user_is_supervisor(db: Session, user: User) -> bool:
