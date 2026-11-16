@@ -7,6 +7,7 @@ renders whatever CreativeTask rows still lack an image.
 
 from __future__ import annotations
 
+import time
 import traceback
 from datetime import datetime
 from uuid import UUID
@@ -196,14 +197,19 @@ def _campaign_lock_key(campaign_id: UUID) -> int:
     return campaign_id.int >> 65  # fits a signed bigint
 
 
-def generate_images(campaign_id: UUID) -> None:
-    """Background job: render + upload the image for every task that lacks one."""
+def generate_images(campaign_id: UUID, deadline: float | None = None) -> bool:
+    """Background job: render + upload the image for every task that lacks one.
+
+    With a `deadline` (time.monotonic() value) it stops early, keeping what it has
+    done, and returns False so the caller can start another run to finish the rest.
+    Returns True when there is nothing left to do (or another run holds the lock).
+    """
     with advisory_lock(_campaign_lock_key(campaign_id)) as got:
         if not got:
-            return
+            return True
         db = SessionLocal()
         try:
-            _generate(db, campaign_id)
+            return _generate(db, campaign_id, deadline)
         except Exception as exc:  # noqa: BLE001
             db.rollback()
             print(f"[experientia] creative generation failed campaign={campaign_id}: {exc}")
@@ -214,8 +220,13 @@ def generate_images(campaign_id: UUID) -> None:
                 cc.generationError = (str(exc) or exc.__class__.__name__)[:500]
                 cc.updatedAt = datetime.utcnow()
                 db.commit()
+            return True
         finally:
             db.close()
+
+
+def _out_of_time(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
 
 
 def _generated_count(db, campaign_id: UUID) -> int:
@@ -226,10 +237,10 @@ def _generated_count(db, campaign_id: UUID) -> int:
     )
 
 
-def _generate(db, campaign_id: UUID) -> None:
+def _generate(db, campaign_id: UUID, deadline: float | None = None) -> bool:
     cc = db.get(CreativeCampaign, campaign_id)
     if not cc:
-        return
+        return True
     cc.generationStatus = CreativeGenerationStatus.PROCESSING
     cc.generationError = None
     cc.updatedAt = datetime.utcnow()
@@ -263,13 +274,18 @@ def _generate(db, campaign_id: UUID) -> None:
             ct.generatedImageKey = key
             ct.generatedImageUrl = url
             ct.updatedAt = datetime.utcnow()
-            if i % _COMMIT_EVERY == 0:
+            if i % _COMMIT_EVERY == 0 or _out_of_time(deadline):
                 db.flush()
                 cc.generatedCount = _generated_count(db, campaign_id)
                 db.commit()
+            if _out_of_time(deadline):
+                return False  # status stays PROCESSING; the next run resumes here
         db.flush()
         cc.generatedCount = _generated_count(db, campaign_id)
         db.commit()
+
+    if _out_of_time(deadline):
+        return False  # leave the print PDF to a fresh run with a full time budget
 
     try:
         built = build_print_pdf(db, campaign_id)
@@ -280,6 +296,7 @@ def _generate(db, campaign_id: UUID) -> None:
     cc.generationStatus = CreativeGenerationStatus.COMPLETED
     cc.updatedAt = datetime.utcnow()
     db.commit()
+    return True
 
 
 def resumable_campaign_ids() -> list[UUID]:

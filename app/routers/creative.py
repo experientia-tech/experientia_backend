@@ -191,16 +191,26 @@ def update_code(task_id: UUID, payload: CreativeCodeUpdate, db: DbSession, user:
 
 
 @router.get("/campaigns/{campaign_id}/creative-print.pdf")
-def download_print_pdf(campaign_id: UUID, db: DbSession, user: ManagerUser):
+def download_print_pdf(
+    campaign_id: UUID,
+    db: DbSession,
+    user: ManagerUser,
+    link: bool = Query(False, description="Return a short-lived S3 link instead of the file"),
+):
     """All generated creatives, one page each, ready to print."""
     campaign = _creative_campaign(db, user, campaign_id)
     cc: CreativeCampaign = campaign.creative
     if not cc.printPdfKey or cc.generationStatus != CreativeGenerationStatus.COMPLETED:
         raise HTTPException(status_code=409, detail="Print PDF is not ready yet")
+    name = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in campaign.name)[:40] or "creatives"
+    if link:
+        # Print PDFs can be far larger than a Lambda response allows.
+        url = storage.presign_download(cc.printPdfKey, f"{name}-print.pdf")
+        if url:
+            return {"url": url, "filename": f"{name}-print.pdf"}
     chunks = storage.iter_bytes(cc.printPdfKey)
     if chunks is None:
         raise HTTPException(status_code=404, detail="Print PDF not found; retry generation")
-    name = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in campaign.name)[:40] or "creatives"
     return StreamingResponse(
         chunks,
         media_type="application/pdf",

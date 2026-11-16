@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import io
 import string
+import time
 import traceback
 from collections import Counter
 from dataclasses import dataclass, field
@@ -367,22 +368,24 @@ def verify_task(db, task_id: UUID) -> CreativeVerificationStatus | None:
     return decision.status
 
 
-def run_verification(campaign_id: UUID | None = None) -> dict:
+def run_verification(campaign_id: UUID | None = None, deadline: float | None = None) -> dict:
     """Verify every pending proof (or one campaign's). The all-campaigns run is single-instance."""
     if campaign_id is None:
         with advisory_lock(NIGHTLY_LOCK_KEY) as got:
             if not got:
                 print("[experientia] creative verify skipped: another instance holds the lock")
                 return {"skipped": True}
-            return _run(None)
-    return _run(campaign_id)
+            return _run(None, deadline)
+    return _run(campaign_id, deadline)
 
 
-def _run(campaign_id: UUID | None) -> dict:
+def _run(campaign_id: UUID | None, deadline: float | None = None) -> dict:
+    """With a `deadline` (time.monotonic()), stops early and sets summary["unfinished"]."""
     settings = get_settings()
     db = SessionLocal()
     tally: Counter = Counter()
     by_campaign: dict[UUID, Counter] = {}
+    unfinished = False
     try:
         q = db.query(CreativeTask.taskId, CreativeTask.campaignId).filter(
             CreativeTask.verificationStatus == CreativeVerificationStatus.PENDING_VERIFICATION
@@ -392,7 +395,13 @@ def _run(campaign_id: UUID | None) -> dict:
         pending = q.order_by(CreativeTask.proofUploadedAt.asc()).all()
         batch = max(1, settings.creative_verify_batch_size)
         for start in range(0, len(pending), batch):
+            if unfinished:
+                break
             for task_id, cid in pending[start : start + batch]:
+                # Per task, not per batch: one OCR can take seconds.
+                if deadline is not None and time.monotonic() >= deadline:
+                    unfinished = True
+                    break
                 try:
                     status = verify_task(db, task_id)
                 except Exception:  # noqa: BLE001
@@ -414,6 +423,7 @@ def _run(campaign_id: UUID | None) -> dict:
         "needs_review": tally[CreativeVerificationStatus.NEEDS_REVIEW.value],
         "still_pending": tally[CreativeVerificationStatus.PENDING_VERIFICATION.value],
         "skipped": tally["SKIPPED"],
+        "unfinished": unfinished,
     }
     print(f"[experientia] creative verify summary {summary}")
     for cid, counts in by_campaign.items():

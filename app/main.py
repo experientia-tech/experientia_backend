@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 # pyrefly: ignore[missing-import]
@@ -9,10 +9,11 @@ from sqlalchemy import inspect, text
 
 from app.config import get_settings
 from app.database import engine
-from app.models import CreativeCampaign, CreativeTask, CreativeVerificationLog
+from app.models import CreativeCampaign, CreativeTask, CreativeVerificationLog, ExportJob
 from app.routers import auth, users_brands, campaigns, tasks, uploads, exports, geo, creative
 from app.services.creative_jobs import resume_pending_generations
 # from app.services.creative_jobs import start_scheduler  # SCHEDULED VERIFICATION (disabled)
+from app.services import lambda_jobs, pdf_jobs  # noqa: F401  (pdf_jobs registers its job)
 from app.services.storage import storage
 
 settings = get_settings()
@@ -109,6 +110,7 @@ def _ensure_creative_tables() -> None:
                 CreativeCampaign.__table__,
                 CreativeTask.__table__,
                 CreativeVerificationLog.__table__,
+                ExportJob.__table__,
             ],
         )
     except Exception as exc:  # noqa: BLE001
@@ -138,6 +140,21 @@ _ensure_creative_task_columns()
 
 if settings.use_s3:
     storage.ensure_bucket_cors()
+
+
+@app.post("/events", include_in_schema=False)
+def lambda_event(event: dict = Body(...)):
+    """Background jobs dispatched by lambda_jobs.dispatch() (async self-invocation).
+
+    The Lambda Web Adapter delivers non-HTTP events here. Plain `def`, so FastAPI runs
+    the job in its threadpool and the invocation lasts until the job is done.
+    """
+    try:
+        return lambda_jobs.handle(event)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/health")

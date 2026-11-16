@@ -27,7 +27,9 @@ from uuid import UUID
 # from zoneinfo import ZoneInfo  # SCHEDULED VERIFICATION
 
 # from app.config import get_settings  # SCHEDULED VERIFICATION
-from app.database import SessionLocal
+from app.config import get_settings
+from app.database import SessionLocal, advisory_lock
+from app.services import lambda_jobs
 from app.services.creative import generate_images, resumable_campaign_ids
 from app.services.creative_verification import run_verification, verify_task
 
@@ -47,6 +49,10 @@ def _ensure_worker() -> None:
 
 
 def _enqueue(kind: str, item_id: UUID | None) -> None:
+    if get_settings().on_lambda:
+        # No long-lived worker thread on Lambda: run it as a separate invocation.
+        lambda_jobs.dispatch("creative", {"kind": kind, "id": str(item_id) if item_id else None})
+        return
     _ensure_worker()
     with _lock:
         if (kind, item_id) in _queued:
@@ -99,7 +105,35 @@ def _worker_loop() -> None:
             _work_q.task_done()
 
 
+@lambda_jobs.register("creative")
+def _run_lambda_job(payload: dict, deadline: float) -> None:
+    """Lambda counterpart of _worker_loop for one job; hands leftovers to a new invocation."""
+    kind = payload.get("kind")
+    item_id = UUID(payload["id"]) if payload.get("id") else None
+    if kind == "generate" and item_id:
+        if not generate_images(item_id, deadline=deadline):
+            lambda_jobs.dispatch("creative", payload)
+    elif kind == "verify_task" and item_id:
+        db = SessionLocal()
+        try:
+            verify_task(db, item_id)
+        finally:
+            db.close()
+    elif kind == "verify_campaign" and item_id:
+        # Stand-in for the local queue's de-duplication: one run per campaign at a time.
+        with advisory_lock((item_id.int >> 65) ^ 0x5EED) as got:
+            if not got:
+                return
+            summary = run_verification(item_id, deadline=deadline)
+        if summary.get("unfinished"):
+            lambda_jobs.dispatch("creative", payload)
+
+
 def resume_pending_generations() -> None:
+    if get_settings().on_lambda:
+        # Every cold start would re-dispatch in-flight campaigns (and those invocations
+        # cold-start too). Lambda runs resume themselves; "Retry generation" covers crashes.
+        return
     try:
         for campaign_id in resumable_campaign_ids():
             enqueue_generation(campaign_id)

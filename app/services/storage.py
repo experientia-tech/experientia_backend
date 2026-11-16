@@ -23,13 +23,16 @@ class StorageService:
         self._bytes_cache: dict[str, bytes] = {}
         if settings.use_s3:
             kwargs = {
-                "aws_access_key_id": settings.aws_access_key_id,
-                "aws_secret_access_key": settings.aws_secret_access_key,
                 "region_name": settings.aws_region,
                 "endpoint_url": settings.s3_endpoint_url
                 or f"https://s3.{settings.aws_region}.amazonaws.com",
                 "config": Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
             }
+            # On Lambda, let boto3 use the role's temporary credentials (they need the
+            # session token, which explicit key/secret would drop).
+            if settings.aws_access_key_id and not settings.on_lambda:
+                kwargs["aws_access_key_id"] = settings.aws_access_key_id
+                kwargs["aws_secret_access_key"] = settings.aws_secret_access_key
             self._s3 = boto3.client("s3", **kwargs)
 
     def make_key(self, task_id: str, filename: str) -> str:
@@ -56,6 +59,36 @@ class StorageService:
 
     def make_creative_print_key(self, campaign_id: str) -> str:
         return f"gig-management/creatives/{campaign_id}/print.pdf"
+
+    def make_export_key(self, campaign_id: str, job_id: str, filename: str) -> str:
+        return f"campaign-reports/{campaign_id}/{job_id}/{filename}"
+
+    def presign_download(self, key: str, filename: str, expires_in: int = 900) -> str | None:
+        """Time-limited S3 GET link that downloads as `filename`. None without S3."""
+        if not self._s3:
+            return None
+        safe = filename.replace('"', "")
+        return self._s3.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": settings.s3_bucket,
+                "Key": key,
+                "ResponseContentDisposition": f'attachment; filename="{safe}"',
+            },
+            ExpiresIn=expires_in,
+        )
+
+    def delete(self, key: str) -> None:
+        """Best-effort delete from S3 or local disk."""
+        try:
+            if self._s3:
+                self._s3.delete_object(Bucket=settings.s3_bucket, Key=key)
+            else:
+                local = self.resolve_local_path(key)
+                if local:
+                    local.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[experientia] delete {key} failed: {exc}")
 
     def public_url(self, key: str) -> str:
         if settings.use_s3:

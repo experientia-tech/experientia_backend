@@ -309,3 +309,27 @@ class CreativeVerificationLog(Base):
     result: Mapped[str] = mapped_column(Text, nullable=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     actorUserId: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+
+
+class ExportJob(Base):
+    """PDF/ZIP export job. In the DB (not process memory) so any Lambda instance can
+    report progress and serve the download. Created by main.py on startup."""
+
+    __tablename__ = "ExportJob"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    campaignId: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("Campaign.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    userId: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    campaignName: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="queued")
+    total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    done: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fileKey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    filename: Mapped[str | None] = mapped_column(Text, nullable=True)
+    contentType: Mapped[str] = mapped_column(Text, nullable=False, default="application/pdf")
+    createdAt: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+    updatedAt: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+    finishedAt: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

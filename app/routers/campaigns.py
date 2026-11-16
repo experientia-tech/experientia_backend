@@ -831,20 +831,35 @@ def get_export_job(campaign_id: UUID, job_id: str, db: DbSession, user: ExportUs
 
 
 @router.get("/{campaign_id}/export/jobs/{job_id}/download")
-def download_export_job(campaign_id: UUID, job_id: str, db: DbSession, user: ExportUser):
+def download_export_job(
+    campaign_id: UUID,
+    job_id: str,
+    db: DbSession,
+    user: ExportUser,
+    link: bool = Query(False, description="Return a short-lived S3 link instead of the file"),
+):
     _require_exportable_campaign(db, user, campaign_id)
     job = get_job(job_id)
     if not job or job.campaign_id != str(campaign_id) or job.user_id != str(user.id):
         raise HTTPException(status_code=404, detail="Export job not found")
-    if job.status.value != "ready" or not job.file_path:
+    if job.status.value != "ready" or not job.file_key:
         raise HTTPException(status_code=409, detail="Export not ready yet")
-    path = Path(job.file_path)
-    if not path.exists():
+    filename = job.filename or Path(job.file_key).name
+    if link:
+        # Lambda caps response size, so large exports go straight from S3 to the browser.
+        url = storage.presign_download(job.file_key, filename)
+        if url:
+            return {"url": url, "filename": filename}
+    local = storage.resolve_local_path(job.file_key)
+    if local:
+        return FileResponse(local, media_type=job.content_type, filename=filename)
+    chunks = storage.iter_bytes(job.file_key)
+    if chunks is None:
         raise HTTPException(status_code=410, detail="Export file expired")
-    return FileResponse(
-        path,
+    return StreamingResponse(
+        chunks,
         media_type=job.content_type,
-        filename=job.filename or path.name,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

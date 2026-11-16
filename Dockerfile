@@ -1,10 +1,19 @@
-# Experientia API — AWS App Runner (ap-south-1)
+# Experientia API — AWS Lambda container image (ap-south-1).
+# The same image also runs as a plain container: the Lambda Web Adapter extension
+# is inert outside Lambda.
 FROM python:3.12-slim
+
+# Runs uvicorn unchanged inside Lambda and translates Function URL requests to HTTP.
+COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PORT=8000
+    PORT=8000 \
+    AWS_LWA_PORT=8000 \
+    AWS_LWA_READINESS_CHECK_PATH=/api/health \
+    AWS_LWA_PASS_THROUGH_PATH=/events \
+    AWS_LWA_ASYNC_INIT=true
 
 WORKDIR /app
 
@@ -25,9 +34,6 @@ USER appuser
 
 EXPOSE 8000
 
-# Single worker: PDF export jobs are in-process memory and must stay sticky.
-# Scale horizontally via ECS tasks only after jobs move to shared storage.
+# One worker per Lambda instance (each instance serves one request at a time).
+# Background jobs run as separate invocations; see app/services/lambda_jobs.py.
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers --timeout-keep-alive 65"]
-
-
-

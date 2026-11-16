@@ -1,0 +1,159 @@
+name: Deploy API to AWS Lambda
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: lambda-experientia-api
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: experientia-api
+  FUNCTION_NAME: experientia-api
+  MEMORY_MB: "3008"
+  TIMEOUT_S: "900"
+  TMP_MB: "4096"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check required secrets
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          MANAGER_OTP: ${{ secrets.MANAGER_OTP }}
+          EXECUTOR_OTP: ${{ secrets.EXECUTOR_OTP }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          LAMBDA_ROLE_ARN: ${{ secrets.LAMBDA_ROLE_ARN }}
+        run: |
+          missing=""
+          for k in DATABASE_URL SECRET_KEY MANAGER_OTP EXECUTOR_OTP S3_BUCKET LAMBDA_ROLE_ARN; do
+            [ -n "${!k}" ] || missing="$missing $k"
+          done
+          if [ -n "$missing" ]; then echo "::error::Missing GitHub secrets:$missing"; exit 1; fi
+
+      - name: Ensure ECR repository exists
+        run: |
+          aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" >/dev/null 2>&1 \
+            || aws ecr create-repository --repository-name "$ECR_REPOSITORY" >/dev/null
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          # Lambda rejects OCI image indexes, so no provenance attestation.
+          docker build --platform linux/amd64 --provenance=false \
+            -t "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          echo "IMAGE_URI=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> "$GITHUB_ENV"
+
+      - name: Create or update function code
+        env:
+          LAMBDA_ROLE_ARN: ${{ secrets.LAMBDA_ROLE_ARN }}
+        run: |
+          if aws lambda get-function --function-name "$FUNCTION_NAME" >/dev/null 2>&1; then
+            aws lambda update-function-code --function-name "$FUNCTION_NAME" \
+              --image-uri "$IMAGE_URI" >/dev/null
+          else
+            echo "Creating function $FUNCTION_NAME"
+            aws lambda create-function --function-name "$FUNCTION_NAME" \
+              --package-type Image --code "ImageUri=$IMAGE_URI" \
+              --role "$LAMBDA_ROLE_ARN" --architectures x86_64 \
+              --memory-size "$MEMORY_MB" --timeout "$TIMEOUT_S" \
+              --ephemeral-storage "Size=$TMP_MB" >/dev/null
+            aws lambda wait function-active-v2 --function-name "$FUNCTION_NAME"
+            # Background jobs re-dispatch themselves; Lambda's automatic retries
+            # would only duplicate exports.
+            aws lambda put-function-event-invoke-config --function-name "$FUNCTION_NAME" \
+              --maximum-retry-attempts 0 >/dev/null
+          fi
+          aws lambda wait function-updated-v2 --function-name "$FUNCTION_NAME"
+
+      - name: Ensure public Function URL
+        run: |
+          if ! aws lambda get-function-url-config --function-name "$FUNCTION_NAME" >/dev/null 2>&1; then
+            aws lambda create-function-url-config --function-name "$FUNCTION_NAME" \
+              --auth-type NONE --invoke-mode BUFFERED >/dev/null
+            aws lambda add-permission --function-name "$FUNCTION_NAME" \
+              --statement-id FunctionURLAllowPublicAccess \
+              --action lambda:InvokeFunctionUrl --principal "*" \
+              --function-url-auth-type NONE >/dev/null
+            # Newer accounts also need InvokeFunction, limited to calls via the URL.
+            aws lambda add-permission --function-name "$FUNCTION_NAME" \
+              --statement-id FunctionURLAllowInvokeAction \
+              --action lambda:InvokeFunction --principal "*" \
+              --invoked-via-function-url >/dev/null \
+              || echo "::warning::Could not add InvokeFunction-via-URL permission; if the URL returns 403, add it in the console (Configuration > Function URL)."
+          fi
+          url=$(aws lambda get-function-url-config --function-name "$FUNCTION_NAME" \
+            --query FunctionUrl --output text)
+          echo "FUNCTION_URL=${url%/}" >> "$GITHUB_ENV"
+
+      - name: Update function configuration
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          MANAGER_OTP: ${{ secrets.MANAGER_OTP }}
+          EXECUTOR_OTP: ${{ secrets.EXECUTOR_OTP }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          PUBLIC_BASE_URL: ${{ secrets.PUBLIC_BASE_URL }}
+          CORS_ORIGINS: ${{ secrets.CORS_ORIGINS }}
+        run: |
+          python3 <<'PY'
+          import json, os
+          env = {
+              "DATABASE_URL": os.environ["DATABASE_URL"],
+              "SECRET_KEY": os.environ["SECRET_KEY"],
+              "MANAGER_OTP": os.environ["MANAGER_OTP"],
+              "EXECUTOR_OTP": os.environ["EXECUTOR_OTP"],
+              "S3_BUCKET": os.environ["S3_BUCKET"],
+              # Lambda can't accept request bodies over 6 MB: browsers upload to S3 directly.
+              "S3_BROWSER_UPLOAD": "true",
+              # Defaults to this function's own URL so image links point back at the API.
+              "PUBLIC_BASE_URL": os.environ.get("PUBLIC_BASE_URL") or os.environ["FUNCTION_URL"],
+          }
+          if os.environ.get("CORS_ORIGINS"):
+              env["CORS_ORIGINS"] = os.environ["CORS_ORIGINS"]
+          with open("lambda-env.json", "w") as fh:
+              json.dump({"Variables": env}, fh)
+          print(f"Prepared {len(env)} environment variables")
+          PY
+          aws lambda update-function-configuration --function-name "$FUNCTION_NAME" \
+            --environment file://lambda-env.json \
+            --memory-size "$MEMORY_MB" --timeout "$TIMEOUT_S" \
+            --ephemeral-storage "Size=$TMP_MB" >/dev/null
+          rm -f lambda-env.json
+          aws lambda wait function-updated-v2 --function-name "$FUNCTION_NAME"
+
+      - name: Smoke test
+        run: |
+          ok=""
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS "$FUNCTION_URL/api/health"; then echo; ok=1; break; fi
+            echo "health check not ready yet ($i)"; sleep 10
+          done
+          echo "API URL: $FUNCTION_URL"
+          [ -n "$ok" ] || { echo "::error::/api/health never answered; check CloudWatch logs for $FUNCTION_NAME"; exit 1; }
+          echo "Set the frontend's VITE_API_URL secret to this URL (no trailing slash) if it changed."

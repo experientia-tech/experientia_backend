@@ -1,7 +1,11 @@
+import os
 from functools import lru_cache
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_ON_LAMBDA = bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
 
 
 class Settings(BaseSettings):
@@ -22,7 +26,8 @@ class Settings(BaseSettings):
         default="sqlite:///./experientia.db",
         validation_alias=AliasChoices("DATABASE_URL", "database_url"),
     )
-    upload_dir: str = "uploads"
+    # Lambda's filesystem is read-only except /tmp.
+    upload_dir: str = Field(default_factory=lambda: "/tmp/uploads" if _ON_LAMBDA else "uploads")
     cors_origins: str = Field(
         default="http://localhost:5173,http://127.0.0.1:5173",
         validation_alias=AliasChoices("CORS_ORIGINS", "cors_origins"),
@@ -40,9 +45,14 @@ class Settings(BaseSettings):
         default="123456",
         validation_alias=AliasChoices("EXECUTOR_OTP", "executor_otp"),
     )
-    # SQLAlchemy pool — sized for App Runner multi-instance (~100+ users)
-    db_pool_size: int = Field(default=10, validation_alias=AliasChoices("DB_POOL_SIZE"))
-    db_max_overflow: int = Field(default=20, validation_alias=AliasChoices("DB_MAX_OVERFLOW"))
+    # SQLAlchemy pool. A Lambda instance serves one request at a time, but many instances
+    # run at once, so keep each one small or RDS runs out of connections.
+    db_pool_size: int = Field(
+        default=3 if _ON_LAMBDA else 10, validation_alias=AliasChoices("DB_POOL_SIZE")
+    )
+    db_max_overflow: int = Field(
+        default=2 if _ON_LAMBDA else 20, validation_alias=AliasChoices("DB_MAX_OVERFLOW")
+    )
 
     aws_access_key_id: str = Field(
         default="",
@@ -68,6 +78,13 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("S3_BROWSER_UPLOAD", "s3_browser_upload"),
     )
 
+    # Background jobs on Lambda run as separate async invocations of this function.
+    # Each one stops after this many seconds and hands the rest to a fresh invocation,
+    # so keep it a couple of minutes under the function timeout (15 min max).
+    job_time_budget_seconds: int = 780
+    # How long finished export files stay downloadable.
+    export_ttl_hours: int = 12
+
     seed_demo: bool = False
     create_tables: bool = False
 
@@ -88,8 +105,17 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
     @property
+    def on_lambda(self) -> bool:
+        return _ON_LAMBDA
+
+    @property
+    def lambda_function_name(self) -> str:
+        return os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "")
+
+    @property
     def use_s3(self) -> bool:
-        return bool(self.s3_bucket and self.aws_access_key_id)
+        # On Lambda, credentials come from the function's IAM role, not env keys.
+        return bool(self.s3_bucket and (self.aws_access_key_id or _ON_LAMBDA))
 
     @property
     def is_sqlite(self) -> bool:
