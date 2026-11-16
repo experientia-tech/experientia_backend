@@ -19,6 +19,11 @@ _url = (
     if "sslmode=" in settings.database_url
     else settings.database_url
 )
+# SQLAlchemy 2.1 maps bare postgresql:// to psycopg (v3); we ship psycopg2.
+for _prefix in ("postgresql://", "postgres://"):
+    if _url.startswith(_prefix):
+        _url = "postgresql+psycopg2://" + _url[len(_prefix):]
+        break
 
 _engine_kwargs: dict = {
     "connect_args": connect_args,

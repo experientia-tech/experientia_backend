@@ -1,6 +1,7 @@
 """Create a login user for local development (idempotent).
 
     python -m app.seed --phone 9360306991 --role manager
+    python -m app.seed --phone 9360306991 --role manager --create-tables  # fresh Postgres
 
 Login OTPs are per role, not per user: MANAGER_OTP / EXECUTOR_OTP in .env.
 A manager is anyone with an active CAMPAIGN_MANAGER membership, so the manager
@@ -15,17 +16,50 @@ from datetime import datetime
 from app.auth import get_user_by_phone, resolve_user_role
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine
-from app.models import Campaign, CampaignMember, CampaignRole, Organization, User
+from sqlalchemy import text
+
+from app.models import (
+    Campaign,
+    CampaignMember,
+    CampaignRole,
+    Organization,
+    TaskStatus,
+    User,
+)
 
 ORG_NAME = "Experientia Dev"
 SETUP_CAMPAIGN = "Manager setup"
 
 
-def seed(phone: str, role: str, first_name: str) -> None:
+def create_postgres_schema() -> None:
+    """Build the full schema on an empty Postgres database (idempotent).
+
+    Normally Prisma owns the Postgres schema. For a fresh database with no Prisma
+    history, create the two native enum types the models expect (they are declared
+    with create_type=False) and then every table.
+    """
+    enums = {"CampaignRole": CampaignRole, "TaskStatus": TaskStatus}
+    with engine.begin() as conn:
+        for name, enum_cls in enums.items():
+            values = ", ".join(f"'{m.value}'" for m in enum_cls)
+            conn.execute(
+                text(
+                    "DO $$ BEGIN "
+                    f'CREATE TYPE "{name}" AS ENUM ({values}); '
+                    "EXCEPTION WHEN duplicate_object THEN NULL; END $$;"
+                )
+            )
+    Base.metadata.create_all(engine)
+    print("[experientia] schema ready: " + ", ".join(sorted(Base.metadata.tables)))
+
+
+def seed(phone: str, role: str, first_name: str, create_tables: bool = False) -> None:
     settings = get_settings()
     if settings.is_sqlite:
         # Prisma owns the Postgres schema; only the local SQLite file needs tables.
         Base.metadata.create_all(engine)
+    elif create_tables:
+        create_postgres_schema()
 
     db = SessionLocal()
     try:
@@ -77,5 +111,10 @@ if __name__ == "__main__":
     parser.add_argument("--phone", required=True)
     parser.add_argument("--role", choices=["manager", "executor"], default="manager")
     parser.add_argument("--first-name", default="Dev")
+    parser.add_argument(
+        "--create-tables",
+        action="store_true",
+        help="Create enum types and all tables first (fresh Postgres database).",
+    )
     args = parser.parse_args()
-    seed(args.phone, args.role, args.first_name)
+    seed(args.phone, args.role, args.first_name, args.create_tables)
