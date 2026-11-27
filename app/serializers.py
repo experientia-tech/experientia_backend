@@ -403,7 +403,10 @@ def campaign_out(
         if u.id in assignee_seen:
             continue
         assignee_seen.add(u.id)
-        role = "executor" if u.id in executor_ids else "manager"
+        # Only real managers (e.g. owners of manager-held Creative tasks) get the manager
+        # label; a removed executor who still holds tasks is still an executor.
+        is_manager = u.id not in executor_ids and u.role == CampaignRole.CAMPAIGN_MANAGER.value
+        role = "manager" if is_manager else "executor"
         assignee_dtos.append(user_out(u, role=role))
 
     return CampaignOut(

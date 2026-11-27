@@ -48,6 +48,7 @@ from app.services.creative import ensure_task_codes
 from app.services.creative_jobs import enqueue_generation
 from app.services.geo import random_points_in_radius
 from app.services.storage import storage
+from app.services import report_data
 from app.services.pdf import build_campaign_pdf
 from app.services.pdf_jobs import start_export_job, get_job, list_campaign_jobs
 
@@ -882,7 +883,9 @@ def export_campaign_pdf(campaign_id: UUID, db: DbSession, user: ExportUser):
     )
     for t in tasks:
         t.campaign = campaign
-    pdf_bytes = build_campaign_pdf(campaign, tasks)
+    resolved: dict = {}
+    pdf_bytes = build_campaign_pdf(campaign, tasks, resolved_addresses=resolved)
+    report_data.save_addresses(resolved)
     safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in campaign.name)[:40]
     filename = f"experientia-{safe_name or campaign_id}.pdf"
     return StreamingResponse(

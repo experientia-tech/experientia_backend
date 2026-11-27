@@ -12,6 +12,8 @@ from app.models import (
     Campaign,
     CampaignMember,
     CampaignRole,
+    Task,
+    TaskStatus,
 )
 from app.schemas import UserOut, BrandOut, BrandCreate, BrandUpdate, TeamUserCreate, TeamMemberOut
 from app.serializers import user_out, brand_out
@@ -33,6 +35,31 @@ def _normalize_phone(phone: str) -> str:
             detail="Enter a valid 10-digit phone number (e.g. 9876543210)",
         )
     return digits
+
+
+def _supervisor_brand_names(db, member: User) -> list[str]:
+    rows = (
+        db.query(Brand.name)
+        .join(BrandMember, BrandMember.brandId == Brand.id)
+        .filter(BrandMember.userId == member.id, BrandMember.active.is_(True))
+        .order_by(Brand.name)
+        .all()
+    )
+    return [r[0] for r in rows]
+
+
+def _find_deleted_member(db, organization_id: UUID, phone: str) -> User | None:
+    """A previously deleted (inactive) non-manager in this org with the same phone."""
+    for u in db.query(User).filter(
+        User.organizationId == organization_id,
+        User.isActive.is_(False),
+    ):
+        if u.role == CampaignRole.CAMPAIGN_MANAGER.value:
+            continue
+        digits = "".join(ch for ch in (u.phone or "") if ch.isdigit())
+        if digits[-10:] == phone:
+            return u
+    return None
 
 
 @router.get("/users/executors", response_model=list[UserOut])
@@ -151,6 +178,45 @@ def create_team_member(payload: TeamUserCreate, db: DbSession, user: ManagerUser
     existing = get_user_by_phone(db, phone)
     if existing and existing.organizationId != user.organizationId:
         raise HTTPException(status_code=400, detail="Phone already used in another organization")
+    if existing and existing.role == CampaignRole.CAMPAIGN_MANAGER.value:
+        # Re-adding a manager's phone used to silently keep them a manager, so the new
+        # "executor" never appeared on the Team page or in campaign executor pickers.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{existing.phone} belongs to a manager account "
+                f"({f'{existing.firstName} {existing.lastName}'.strip()}). "
+                "Use a different phone number."
+            ),
+        )
+    if existing:
+        # One person, one role: switching between executor and supervisor goes through
+        # an explicit delete so nobody changes role (and access) by accident.
+        current = resolve_user_role(db, existing)
+        name = f"{existing.firstName} {existing.lastName}".strip()
+        if role == "executor" and current == "supervisor":
+            brand_names = ", ".join(_supervisor_brand_names(db, existing)) or "a brand"
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{name} ({existing.phone}) is already a supervisor for {brand_names}. "
+                    "A supervisor can't also be an executor. To make them an executor, "
+                    "delete them from the Supervisors tab first, then add them here again."
+                ),
+            )
+        if role == "supervisor" and current == "executor":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{name} ({existing.phone}) is already an executor. "
+                    "An executor can't also be a supervisor. To make them a supervisor, "
+                    "delete them from the Executors tab first, then add them here again."
+                ),
+            )
+    else:
+        # Someone deleted earlier with this phone: bring that row back instead of
+        # creating a duplicate user. Their old links were switched off on delete.
+        existing = _find_deleted_member(db, user.organizationId, phone)
 
     brand = None
     if payload.brand_id:
@@ -239,13 +305,6 @@ def create_team_member(payload: TeamUserCreate, db: DbSession, user: ManagerUser
                         location=brand.name,
                     )
                 )
-    elif role == "executor":
-        # Ensure they are not stuck as inactive brand supervisors
-        for link in (
-            db.query(BrandMember).filter(BrandMember.userId == member.id, BrandMember.active.is_(True)).all()
-        ):
-            # Keep brand link if intentionally dual-role; for pure executor creation leave as-is
-            pass
 
     db.commit()
     db.refresh(member)
@@ -255,11 +314,49 @@ def create_team_member(payload: TeamUserCreate, db: DbSession, user: ManagerUser
         last_name=member.lastName,
         full_name=f"{member.firstName} {member.lastName}".strip(),
         phone=member.phone,
-        role=role,
+        # Report the role the user actually ends up with, not just the one requested.
+        role=resolve_user_role(db, member),
         brand_id=brand.id if brand else None,
         brand_name=brand.name if brand else None,
         active=True,
     )
+
+
+@router.delete("/team/{member_id}")
+def delete_team_member(member_id: UUID, db: DbSession, user: ManagerUser):
+    """Soft-delete an executor or supervisor: they lose access and leave every brand and
+    campaign. Adding the same phone again later brings the row back with the new role."""
+    member = (
+        db.query(User)
+        .filter(
+            User.id == member_id,
+            User.organizationId == user.organizationId,
+            User.isActive.is_(True),
+        )
+        .first()
+    )
+    if not member:
+        raise HTTPException(status_code=404, detail="Team member not found")
+    if member.role == CampaignRole.CAMPAIGN_MANAGER.value:
+        raise HTTPException(status_code=400, detail="Managers can't be deleted from the Team page")
+
+    role = resolve_user_role(db, member)
+    open_tasks = (
+        db.query(Task)
+        .filter(Task.executorUserId == member.id, Task.status != TaskStatus.ACCEPTED)
+        .count()
+    )
+
+    member.isActive = False
+    member.updatedAt = datetime.utcnow()
+    db.query(BrandMember).filter(
+        BrandMember.userId == member.id, BrandMember.active.is_(True)
+    ).update({BrandMember.active: False}, synchronize_session=False)
+    db.query(CampaignMember).filter(
+        CampaignMember.userId == member.id, CampaignMember.active.is_(True)
+    ).update({CampaignMember.active: False}, synchronize_session=False)
+    db.commit()
+    return {"ok": True, "id": str(member.id), "role": role, "open_tasks": open_tasks}
 
 
 @router.get("/brands", response_model=list[BrandOut])

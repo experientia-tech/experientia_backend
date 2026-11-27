@@ -85,6 +85,30 @@ class Settings(BaseSettings):
     # How long finished export files stay downloadable.
     export_ttl_hours: int = 12
 
+    # Campaign report PDF (app/services/pdf.py). Contact lines left empty are omitted.
+    report_brand_name: str = "Experientia"
+    report_tagline: str = "Campaign execution and proof-of-work reporting"
+    report_website: str = ""
+    report_email: str = ""
+    report_phone: str = ""
+    # PNG/JPG logo drawn on every page. Empty → app/assets/experientia-logo.png if it
+    # exists, otherwise a drawn "experientia" wordmark.
+    report_logo_path: str = ""
+    # Capture times, dates and sunrise/sunset are shown in this zone.
+    report_timezone: str = "Asia/Kolkata"
+    # Map tiles stitched into the report maps: {z}/{x}/{y}, optional {s} subdomain
+    # (a-d) and {r} ("@2x" retina, 512px tiles). The default OpenStreetMap servers are
+    # free but meant for light use (tiles are cached per process); for heavy export
+    # volume point this at a paid provider and update the attribution to match.
+    report_map_tiles: str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    report_map_attribution: str = "© OpenStreetMap contributors"
+    # Restyle tiles to the soft grey look of the report (pins stay in brand colour).
+    report_map_greyscale: bool = True
+    # Reverse-geocode task addresses via Nominatim (1 request/second). Addresses found
+    # are saved on the task, so each location is only looked up once.
+    report_geocode: bool = True
+    report_geocode_budget_seconds: float = 90.0
+
     seed_demo: bool = False
     create_tables: bool = False
 

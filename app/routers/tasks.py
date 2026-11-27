@@ -14,6 +14,7 @@ from app.models import Task, Campaign, User, TaskStatus
 from app.schemas import TaskOut, TaskDetailsSubmit, ProofImageCreate, ProofImageOut, ExecutorCampaignSummary, ExecutorTasksPage
 from app.serializers import task_out, resolve_sequence_number
 from app.media_rules import normalize_service_type
+from app.services import report_data
 from app.services.pdf import build_task_pdf
 from app.services.geo import within_radius, haversine_km
 from app.media_rules import slots_for, detail_form_for, slot_label, photos_for, campaign_radius_km, is_creative
@@ -371,7 +372,9 @@ def export_task_pdf(task_id: UUID, db: DbSession, user: CurrentUser):
         raise HTTPException(status_code=404, detail="Task not found")
     if not user_is_manager(db, user):
         raise HTTPException(status_code=403, detail="Manager access required")
-    pdf_bytes = build_task_pdf(task, task.campaign)
+    resolved: dict = {}
+    pdf_bytes = build_task_pdf(task, task.campaign, resolved_addresses=resolved)
+    report_data.save_addresses(resolved)
     filename = f"experientia-task-{task_id}.pdf"
     return StreamingResponse(
         io.BytesIO(pdf_bytes),

@@ -26,7 +26,7 @@ from sqlalchemy.orm import joinedload
 from app.config import get_settings
 from app.database import SessionLocal
 from app.models import Campaign, ExportJob, Task
-from app.services import lambda_jobs
+from app.services import lambda_jobs, report_data
 from app.services.pdf import build_campaign_export
 from app.services.storage import storage
 
@@ -333,13 +333,16 @@ def run_job(job_id: str) -> None:
                 progress_db.commit()
 
             on_progress(0, len(tasks))
+            resolved: dict = {}
             result_path, filename, content_type = build_campaign_export(
                 campaign,
                 tasks,
                 out_dir=out_dir,
                 stem=stem,
                 on_progress=on_progress,
+                resolved_addresses=resolved,
             )
+            report_data.save_addresses(resolved)
             key = storage.make_export_key(str(campaign_uuid), job_id, filename)
             storage.upload_file(key, Path(result_path), content_type)
         except Exception as exc:  # noqa: BLE001
