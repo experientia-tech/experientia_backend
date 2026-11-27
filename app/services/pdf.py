@@ -106,14 +106,23 @@ def _task_coords(task: Task, campaign: Campaign) -> tuple[float | None, float | 
     return None, None
 
 
-def _task_photos(task: Task) -> list[tuple[bytes | None, str | None]]:
+def _float_or_none(value) -> float | None:
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _task_photos(task: Task) -> list[tuple[bytes | None, str | None, float | None, float | None]]:
+    """(image bytes, slot, latitude, longitude) per photo; coords are where it was taken."""
     out = []
     for img in (task.metadata_ or {}).get("images") or []:
         if isinstance(img, str):
-            url, key, slot = img, None, None
+            url, key, slot, lat, lng = img, None, None, None, None
         else:
             url, key, slot = img.get("url", ""), img.get("key"), img.get("slot")
-        out.append((storage.get_bytes(key, url), slot))
+            lat, lng = _float_or_none(img.get("latitude")), _float_or_none(img.get("longitude"))
+        out.append((storage.get_bytes(key, url), slot, lat, lng))
     return out
 
 
@@ -450,7 +459,7 @@ def _draw_task_page(
     p.vline(287, 70, height)
 
     # Left: photos
-    _draw_photos(p, task, service, left=32, top=94, width=231, bottom=height - 26)
+    _draw_photos(p, task, service, lat, lng, left=32, top=94, width=231, bottom=height - 22)
 
     # Right: completion + reference
     if _is_completed(task):
@@ -507,15 +516,19 @@ def _extra_lines(meta: dict) -> list[tuple[str, str]]:
     return out
 
 
-def _draw_photos(p: Page, task: Task, service: str, *, left, top, width, bottom) -> None:
+def _draw_photos(
+    p: Page, task: Task, service: str, task_lat, task_lng, *, left, top, width, bottom
+) -> None:
     photos = _task_photos(task)
-    caption_h = 22.0
+    caption_h = 34.0  # caption line + lat/lon line
     gap = 12.0
     n = max(1, len(photos))
     slot_h = (bottom - top - n * caption_h - (n - 1) * gap) / n
     for i in range(n):
         y = top + i * (slot_h + caption_h + gap)
-        data, slot = photos[i] if photos else (None, None)
+        data, slot, lat, lng = photos[i] if photos else (None, None, None, None)
+        if lat is None or lng is None:  # photo without its own GPS: use the task's location
+            lat, lng = task_lat, task_lng
         reader = _cover_crop(data, width, slot_h) if data else None
         if reader:
             p.image(reader, left, y, width, slot_h, radius=8)
@@ -525,6 +538,8 @@ def _draw_photos(p: Page, task: Task, service: str, *, left, top, width, bottom)
                    REG, 9, MUTED, "center")
         caption = service if n == 1 or not slot else f"{service} · {slot_label(slot)}" if service else slot_label(slot)
         p.text(left + width / 2, y + slot_h + 16, caption, REG, 8.5, SUBTLE, "center")
+        if lat is not None and lng is not None:
+            p.text(left + width / 2, y + slot_h + 28, f"Lat {lat:.6f}, Lon {lng:.6f}", REG, 8, MUTED, "center")
 
 
 def _draw_thank_you(c, campaign: Campaign) -> None:
