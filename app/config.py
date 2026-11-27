@@ -87,7 +87,7 @@ class Settings(BaseSettings):
 
     # Campaign report PDF (app/services/pdf.py). Contact lines left empty are omitted.
     report_brand_name: str = "Experientia"
-    report_tagline: str = "Campaign execution and proof-of-work reporting"
+    report_tagline: str = "Experience Marketing: Beyond Ordinary"
     report_website: str = ""
     report_email: str = ""
     report_phone: str = ""

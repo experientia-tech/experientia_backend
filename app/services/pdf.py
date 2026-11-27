@@ -34,7 +34,7 @@ ZIP_THRESHOLD = 100
 
 # --- design tokens --------------------------------------------------------------------
 
-ACCENT_RGB = (37, 99, 235)  # Experientia blue (#2563EB, the web app accent)
+ACCENT_RGB = (15, 72, 141)  # Experientia logo blue (#0F488D)
 ACCENT = colors.Color(*(c / 255 for c in ACCENT_RGB))
 INK = colors.HexColor("#0F172A")
 BODY = colors.HexColor("#1E293B")
@@ -273,21 +273,34 @@ def _ellipsize(s: str, font: str, size: float, width: float) -> str:
     return s.rstrip() + "…"
 
 
-def _draw_logo(p: Page, x: float, center_top: float, max_w: float = 96, max_h: float = 30) -> float:
-    """Experientia logo, left-aligned, vertically centred on `center_top`. Returns width."""
+def _draw_logo(p: Page, x: float, center_top: float, max_w: float = 150, max_h: float = 28) -> float:
+    """Experientia logo, left-aligned, vertically centred on `center_top`. Returns width.
+
+    The logo file (app/assets/experientia-logo.png) is used in one of two ways:
+    - wide image (a full logo with the name in it): replaces the whole wordmark;
+    - square-ish image (an icon): replaces the blue "e" tile, the name is still drawn.
+    """
+    s = max_h / 30
+    tile = 22 * s
+    icon = None
     path = _logo_file()
     if path:
         try:
             reader = ImageReader(str(path))
-            w, _ = p.image_fit(reader, x, center_top - max_h / 2, max_w, max_h, align="left")
-            return w
+            iw, ih = reader.getSize()
+            if iw / ih >= 1.6:
+                w, _ = p.image_fit(reader, x, center_top - max_h / 2, max_w, max_h, align="left")
+                return w
+            icon = reader
         except Exception:  # noqa: BLE001
-            pass
-    # Drawn wordmark: blue tile with a white "e" + the product name
-    s = max_h / 30
-    tile = 22 * s
-    p.rect(x, center_top - tile / 2, tile, tile, ACCENT, radius=5 * s)
-    p.text(x + tile / 2, center_top + 5.6 * s, "e", BOLD, 17 * s, colors.white, align="center")
+            icon = None
+    if icon is not None:
+        icon_h = 26 * s
+        tile, _ = p.image_fit(icon, x, center_top - icon_h / 2, icon_h * 1.6, icon_h, align="left")
+    else:
+        # Drawn mark: blue tile with a white "e"
+        p.rect(x, center_top - tile / 2, tile, tile, ACCENT, radius=5 * s)
+        p.text(x + tile / 2, center_top + 5.6 * s, "e", BOLD, 17 * s, colors.white, align="center")
     name = get_settings().report_brand_name.lower()
     p.text(x + tile + 6 * s, center_top + 5.2 * s, name, BOLD, 15 * s, INK)
     return tile + 6 * s + p.c.stringWidth(name, BOLD, 15 * s)
@@ -405,7 +418,10 @@ def _draw_task_page(
     # Right column geometry decides the page height
     rx, rw = 311.0, 252.0
     inner_x, inner_w = rx + 18, rw - 36
-    addr_lines = simpleSplit(address, REG, 10, inner_w)[:5]
+    addr_lines = simpleSplit(address, REG, 10, inner_w)
+    if len(addr_lines) > 7:  # very long addresses: keep 7 lines, end with an ellipsis
+        addr_lines = addr_lines[:7]
+        addr_lines[-1] = _ellipsize(addr_lines[-1] + " …", REG, 10, inner_w)
     card_top = 168.0
     addr_first = card_top + 47
     map_top = addr_first + (len(addr_lines) - 1) * 17 + 34
@@ -525,7 +541,7 @@ def _draw_thank_you(c, campaign: Campaign) -> None:
     _draw_illustration(p, MARGIN, 262, right - MARGIN, 300)
 
     p.text(MARGIN, 652, "Powered By", SEMI, 8.5, MUTED)
-    _draw_logo(p, MARGIN, 682, max_w=110, max_h=30)
+    _draw_logo(p, MARGIN, 682, max_w=160, max_h=30)
     p.para(MARGIN, 716, s.report_tagline, 210, REG, 9, 14, SUBTLE, max_lines=3)
 
     contacts = [v for v in (s.report_website, s.report_email, s.report_phone) if v]
