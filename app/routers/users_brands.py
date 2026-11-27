@@ -43,25 +43,25 @@ def list_executors(db: DbSession, user: ManagerUser):
         .order_by(User.firstName)
         .all()
     )
-    executor_ids = {
+    # Same rule as resolve_user_role: anyone who is not a manager or supervisor is an
+    # executor, including new users who have not been assigned to any campaign yet.
+    supervisor_ids = {
         m.userId
-        for m in db.query(CampaignMember)
+        for m in db.query(BrandMember.userId).filter(BrandMember.active.is_(True)).all()
+    } | {
+        m.userId
+        for m in db.query(CampaignMember.userId)
         .filter(
-            CampaignMember.role == CampaignRole.EXECUTOR,
+            CampaignMember.role == CampaignRole.SUPERVISOR,
             CampaignMember.active.is_(True),
         )
         .all()
     }
-    # Users who are only supervisors should not appear as field executors
-    supervisor_only = {
-        m.userId
-        for m in db.query(BrandMember)
-        .filter(BrandMember.active.is_(True))
-        .all()
-    }
-    picked = [u for u in org_users if u.id in executor_ids and u.id not in supervisor_only]
-    if not picked:
-        picked = [u for u in org_users if u.id not in supervisor_only] or org_users
+    picked = [
+        u
+        for u in org_users
+        if u.role != CampaignRole.CAMPAIGN_MANAGER.value and u.id not in supervisor_ids
+    ]
     return [user_out(u, role="executor") for u in picked]
 
 
