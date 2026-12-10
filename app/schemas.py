@@ -128,6 +128,8 @@ class TaskOut(BaseModel):
     latitude: float | None = None
     longitude: float | None = None
     within_geofence: bool | None = None
+    # "photo" (from the photo itself), "device" (phone GPS) or "manual" (set by an admin)
+    location_source: str | None = None
     required_photos: int = 1
     service_type: str | None = None
     detail_form: str | None = None
@@ -176,11 +178,17 @@ class TaskDetailsSubmit(BaseModel):
     gym_location: str | None = None
 
 
+class TaskLocationSet(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+
+
 class ProofImageCreate(BaseModel):
     storage_key: str
     url: str
-    latitude: float
-    longitude: float
+    # Phone GPS at upload; used only when the photo itself carries no location.
+    latitude: float | None = None
+    longitude: float | None = None
     slot: str = "photo_1"
     captured_at: datetime | None = None
 

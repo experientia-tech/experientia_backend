@@ -90,37 +90,19 @@ def _image_count(meta: dict) -> int:
     return n
 
 
-def _images(
-    meta: dict,
-    limit: int | None = None,
-    *,
-    fallback_lat: float | None = None,
-    fallback_lng: float | None = None,
-) -> list[ProofImageOut]:
+def _images(meta: dict, limit: int | None = None) -> list[ProofImageOut]:
+    """Each photo carries only the location recorded for it; none if it had none."""
     out = []
     for img in meta.get("images") or []:
         if isinstance(img, str):
-            out.append(
-                ProofImageOut(
-                    url=storage.viewable_url(img),
-                    slot="photo_1",
-                    latitude=fallback_lat,
-                    longitude=fallback_lng,
-                )
-            )
+            out.append(ProofImageOut(url=storage.viewable_url(img), slot="photo_1"))
         elif isinstance(img, dict) and img.get("url"):
-            lat = img.get("latitude")
-            lng = img.get("longitude")
-            if lat is None:
-                lat = fallback_lat
-            if lng is None:
-                lng = fallback_lng
             out.append(
                 ProofImageOut(
                     url=storage.viewable_url(img.get("url"), img.get("key")),
                     slot=img.get("slot") or "photo_1",
-                    latitude=lat,
-                    longitude=lng,
+                    latitude=img.get("latitude"),
+                    longitude=img.get("longitude"),
                     captured_at=img.get("capturedAt") or img.get("captured_at"),
                 )
             )
@@ -228,27 +210,15 @@ def task_out(task: Task, sequence_number: int = 0, image_limit: int | None = 1) 
     loc = meta.get("location") or {}
     driver = meta.get("driver") or {}
     gym = meta.get("gym") or {}
-    target = meta.get("target") or {}
-    lat = target.get("latitude")
-    lng = target.get("longitude")
-    if lat is None:
-        lat = loc.get("latitude")
-    if lng is None:
-        lng = loc.get("longitude")
-    if lat is None and campaign:
-        lat = campaign.latitude
-    if lng is None and campaign:
-        lng = campaign.longitude
+    # Where its photos were taken; none until a located photo is uploaded.
+    lat = loc.get("latitude")
+    lng = loc.get("longitude")
+    images = _images(meta, limit=image_limit)
 
-    # Older proofs may lack per-image GPS — inherit task location so map view works.
-    images = _images(meta, limit=image_limit, fallback_lat=lat, fallback_lng=lng)
-
-    target_lat = target.get("latitude")
-    target_lng = target.get("longitude")
     within_geofence = None
     if (
-        target_lat is not None
-        and target_lng is not None
+        lat is not None
+        and lng is not None
         and campaign
         and campaign.latitude is not None
         and campaign.longitude is not None
@@ -256,8 +226,8 @@ def task_out(task: Task, sequence_number: int = 0, image_limit: int | None = 1) 
         within_geofence = within_radius(
             campaign.latitude,
             campaign.longitude,
-            target_lat,
-            target_lng,
+            lat,
+            lng,
             campaign_radius_km(campaign),
         )
 
@@ -276,6 +246,7 @@ def task_out(task: Task, sequence_number: int = 0, image_limit: int | None = 1) 
         latitude=lat,
         longitude=lng,
         within_geofence=within_geofence,
+        location_source=loc.get("source") if lat is not None else None,
         required_photos=photos_for(service),
         service_type=service,
         detail_form=form,

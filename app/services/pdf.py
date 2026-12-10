@@ -89,11 +89,10 @@ def _short_date(value: datetime | None) -> str:
 
 
 def _task_coords(task: Task, campaign: Campaign) -> tuple[float | None, float | None]:
-    """Where the proof was captured (GPS), falling back to the planned target point."""
+    """Where the proof photos were taken; (None, None) if no photo carries a location."""
     meta = task.metadata_ or {}
     candidates = [meta.get("location") or {}]
     candidates += [i for i in (meta.get("images") or []) if isinstance(i, dict)]
-    candidates += [meta.get("target") or {}]
     for c in candidates:
         lat, lng = c.get("latitude"), c.get("longitude")
         if lat is not None and lng is not None:
@@ -101,8 +100,6 @@ def _task_coords(task: Task, campaign: Campaign) -> tuple[float | None, float | 
                 return float(lat), float(lng)
             except (TypeError, ValueError):
                 continue
-    if campaign.latitude is not None and campaign.longitude is not None:
-        return float(campaign.latitude), float(campaign.longitude)
     return None, None
 
 
@@ -421,8 +418,10 @@ def _draw_task_page(
         address = addresses.lookup(task.id, lat, lng)
     if not address:
         address = (
-            f"{lat:.6f}, {lng:.6f}" if lat is not None else (campaign.address or "Location not recorded")
+            f"{lat:.6f}, {lng:.6f}" if lat is not None else "Location not recorded"
         )
+    if lat is not None and (meta.get("location") or {}).get("source") == "manual":
+        address = f"{address} (location set by admin)"
 
     # Right column geometry decides the page height
     rx, rw = 311.0, 252.0
@@ -459,7 +458,7 @@ def _draw_task_page(
     p.vline(287, 70, height)
 
     # Left: photos
-    _draw_photos(p, task, service, lat, lng, left=32, top=94, width=231, bottom=height - 22)
+    _draw_photos(p, task, service, left=32, top=94, width=231, bottom=height - 22)
 
     # Right: completion + reference
     if _is_completed(task):
@@ -516,9 +515,7 @@ def _extra_lines(meta: dict) -> list[tuple[str, str]]:
     return out
 
 
-def _draw_photos(
-    p: Page, task: Task, service: str, task_lat, task_lng, *, left, top, width, bottom
-) -> None:
+def _draw_photos(p: Page, task: Task, service: str, *, left, top, width, bottom) -> None:
     photos = _task_photos(task)
     caption_h = 34.0  # caption line + lat/lon line
     gap = 12.0
@@ -527,8 +524,6 @@ def _draw_photos(
     for i in range(n):
         y = top + i * (slot_h + caption_h + gap)
         data, slot, lat, lng = photos[i] if photos else (None, None, None, None)
-        if lat is None or lng is None:  # photo without its own GPS: use the task's location
-            lat, lng = task_lat, task_lng
         reader = _cover_crop(data, width, slot_h) if data else None
         if reader:
             p.image(reader, left, y, width, slot_h, radius=8)

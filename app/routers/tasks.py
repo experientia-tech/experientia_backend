@@ -11,7 +11,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.auth import CurrentUser, ManagerUser, DbSession, user_is_manager, user_is_supervisor, can_view_campaign
 from app.models import Task, Campaign, User, TaskStatus
-from app.schemas import TaskOut, TaskDetailsSubmit, ProofImageCreate, ProofImageOut, ExecutorCampaignSummary, ExecutorTasksPage
+from app.schemas import TaskOut, TaskDetailsSubmit, TaskLocationSet, ProofImageCreate, ProofImageOut, ExecutorCampaignSummary, ExecutorTasksPage
 from app.serializers import task_out, resolve_sequence_number
 from app.media_rules import normalize_service_type
 from app.services import report_data
@@ -23,6 +23,7 @@ from app.config import get_settings
 from app.services.creative import RESUBMITTABLE, EXECUTOR_OPEN, record_proof, clear_proof
 from app.services.creative_jobs import enqueue_task_verification
 from app.services.storage import storage
+from app.services.photo_gps import read_photo_meta
 
 router = APIRouter(prefix="/api", tags=["tasks"])
 
@@ -56,55 +57,6 @@ def _sequence_for_task(db, task: Task) -> int:
     return 0
 
 
-def _backfill_image_gps(task: Task) -> bool:
-    """Copy task location onto proof images that were saved without GPS."""
-    meta = _meta(task)
-    loc = meta.get("location") or {}
-    target = meta.get("target") or {}
-    lat = loc.get("latitude") if loc.get("latitude") is not None else target.get("latitude")
-    lng = loc.get("longitude") if loc.get("longitude") is not None else target.get("longitude")
-    if lat is None and task.campaign:
-        lat = task.campaign.latitude
-    if lng is None and task.campaign:
-        lng = task.campaign.longitude
-    if lat is None or lng is None:
-        return False
-
-    images = meta.get("images") or []
-    changed = False
-    new_images = []
-    for img in images:
-        if isinstance(img, str):
-            new_images.append(
-                {
-                    "url": img,
-                    "slot": "photo_1",
-                    "latitude": lat,
-                    "longitude": lng,
-                }
-            )
-            changed = True
-            continue
-        if not isinstance(img, dict):
-            new_images.append(img)
-            continue
-        entry = dict(img)
-        if entry.get("latitude") is None:
-            entry["latitude"] = lat
-            changed = True
-        if entry.get("longitude") is None:
-            entry["longitude"] = lng
-            changed = True
-        new_images.append(entry)
-    if changed:
-        meta["images"] = new_images
-        if not meta.get("sequenceNumber"):
-            # leave sequence to caller; GPS-only backfill here
-            pass
-        _set_meta(task, meta)
-    return changed
-
-
 def _can_access(db, user: User, task: Task) -> bool:
     if task.campaign and task.campaign.organizationId != user.organizationId:
         return False
@@ -126,6 +78,33 @@ def _can_edit_task(db, user: User, task: Task) -> bool:
 
 def _meta(task: Task) -> dict:
     return copy.deepcopy(task.metadata_) if task.metadata_ else {}
+
+
+def _sync_task_location(meta: dict) -> None:
+    """Task location = where its latest located photo was taken; none without one."""
+    located = [
+        img
+        for img in meta.get("images") or []
+        if isinstance(img, dict) and img.get("latitude") is not None and img.get("longitude") is not None
+    ]
+    if not located:
+        # A location an admin set by hand stays until a located photo replaces it.
+        if (meta.get("location") or {}).get("source") != "manual":
+            meta.pop("location", None)
+        return
+    latest = located[-1]
+    prev = meta.get("location") or {}
+    loc = {
+        "latitude": latest["latitude"],
+        "longitude": latest["longitude"],
+        "source": latest.get("locationSource"),
+    }
+    # While the point is unchanged keep its looked-up address and who set it.
+    if (prev.get("latitude"), prev.get("longitude")) == (loc["latitude"], loc["longitude"]):
+        for key in ("address", "setBy", "setAt"):
+            if prev.get(key):
+                loc[key] = prev[key]
+    meta["location"] = loc
 
 
 def _set_meta(task: Task, meta: dict) -> None:
@@ -180,8 +159,6 @@ def get_task(task_id: UUID, db: DbSession, user: CurrentUser):
     if seq > 0 and not meta.get("sequenceNumber"):
         meta["sequenceNumber"] = seq
         _set_meta(task, meta)
-        dirty = True
-    if _backfill_image_gps(task):
         dirty = True
     if dirty:
         db.commit()
@@ -275,49 +252,46 @@ def add_proof(task_id: UUID, payload: ProofImageCreate, db: DbSession, user: Cur
     if payload.slot in have:
         images = [img for img in images if img.get("slot") != payload.slot]
 
-    # Managers may upload from the office — skip geofence enforcement. Creative proofs
-    # are accepted as captured; the code check later decides whether they pass.
-    if (
-        not is_manager
-        and creative is None
-        and campaign.latitude is not None
-        and campaign.longitude is not None
-    ):
-        if not within_radius(
-            campaign.latitude,
-            campaign.longitude,
-            payload.latitude,
-            payload.longitude,
-            campaign_radius_km(campaign),
-        ):
-            dist = haversine_km(
-                campaign.latitude, campaign.longitude, payload.latitude, payload.longitude
-            )
-            radius = campaign_radius_km(campaign)
+    # Where the photo was taken: the photo's own GPS first, then the phone's live GPS.
+    photo = read_photo_meta(storage.get_bytes(payload.storage_key, payload.url, cache=False))
+    if photo.has_location:
+        lat, lng, source = photo.latitude, photo.longitude, "photo"
+    elif payload.latitude is not None and payload.longitude is not None:
+        lat, lng, source = payload.latitude, payload.longitude, "device"
+    else:
+        lat, lng, source = None, None, None
+
+    # Managers may upload from the office, and creative proofs are judged by their code,
+    # so only executors' regular proofs must carry a location inside the campaign area.
+    if not is_manager and creative is None:
+        if lat is None or lng is None:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    f"Photo is {dist:.2f} km from campaign center — "
-                    f"must be within {radius} km"
-                ),
+                detail="This photo has no location. Turn on location for the camera and the "
+                "browser, then capture the photo again.",
             )
+        if campaign.latitude is not None and campaign.longitude is not None:
+            radius = campaign_radius_km(campaign)
+            if not within_radius(campaign.latitude, campaign.longitude, lat, lng, radius):
+                dist = haversine_km(campaign.latitude, campaign.longitude, lat, lng)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Photo is {dist:.2f} km from campaign center — must be within {radius} km",
+                )
 
-    captured = (payload.captured_at or datetime.utcnow()).isoformat()
+    captured = (photo.captured_at or payload.captured_at or datetime.utcnow()).isoformat()
     entry = {
         "url": payload.url,
         "key": payload.storage_key,
         "slot": payload.slot,
-        "latitude": payload.latitude,
-        "longitude": payload.longitude,
+        "latitude": lat,
+        "longitude": lng,
+        "locationSource": source,
         "capturedAt": captured,
     }
     images.append(entry)
     meta["images"] = images
-    meta["location"] = {
-        "latitude": payload.latitude,
-        "longitude": payload.longitude,
-        "accuracy": meta.get("location", {}).get("accuracy"),
-    }
+    _sync_task_location(meta)
     _set_meta(task, meta)
     if not task.startedAt:
         task.startedAt = datetime.utcnow()
@@ -338,6 +312,44 @@ def add_proof(task_id: UUID, payload: ProofImageCreate, db: DbSession, user: Cur
     )
 
 
+@router.put("/tasks/{task_id}/location", response_model=TaskOut)
+def set_task_location(task_id: UUID, payload: TaskLocationSet, db: DbSession, user: CurrentUser):
+    """Admins may set a task's location by hand, e.g. to correct a wrong or missing one.
+
+    Photos with GPS stored in the image itself keep their own location; every other photo
+    of the task takes the new point, marked as set by an admin.
+    """
+    task = _load_task(db, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if not _can_access(db, user, task) or not user_is_manager(db, user):
+        raise HTTPException(status_code=403, detail="Manager access required")
+
+    meta = _meta(task)
+    images = []
+    for img in meta.get("images") or []:
+        if isinstance(img, dict) and img.get("locationSource") != "photo":
+            img = {
+                **img,
+                "latitude": payload.latitude,
+                "longitude": payload.longitude,
+                "locationSource": "manual",
+            }
+        images.append(img)
+    meta["images"] = images
+    meta["location"] = {
+        "latitude": payload.latitude,
+        "longitude": payload.longitude,
+        "source": "manual",
+        "setBy": str(user.id),
+        "setAt": datetime.utcnow().isoformat(),
+    }
+    _set_meta(task, meta)
+    db.commit()
+    task = _load_task(db, task_id)
+    return task_out(task, sequence_number=_sequence_for_task(db, task), image_limit=None)
+
+
 @router.delete("/tasks/{task_id}/proofs/{slot}")
 def delete_proof(task_id: UUID, slot: str, db: DbSession, user: CurrentUser):
     task = _load_task(db, task_id)
@@ -354,6 +366,7 @@ def delete_proof(task_id: UUID, slot: str, db: DbSession, user: CurrentUser):
         raise HTTPException(status_code=404, detail="Proof not found")
 
     meta["images"] = images
+    _sync_task_location(meta)
     _set_meta(task, meta)
     service = task.campaign.serviceType if task.campaign else None
     if is_creative(service) and task.creative:

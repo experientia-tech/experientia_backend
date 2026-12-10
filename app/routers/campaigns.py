@@ -43,10 +43,9 @@ from app.schemas import (
 )
 from app.serializers import campaign_list_item_from_counts, campaign_out, resolve_sequence_number
 from app.config import get_settings
-from app.media_rules import normalize_service_type, campaign_radius_km, is_creative
+from app.media_rules import normalize_service_type, is_creative
 from app.services.creative import ensure_task_codes
 from app.services.creative_jobs import enqueue_generation
-from app.services.geo import random_points_in_radius
 from app.services.storage import storage
 from app.services import report_data
 from app.services.pdf import build_campaign_pdf
@@ -346,19 +345,9 @@ def _generate_tasks(db, campaign: Campaign, executors: list[User]) -> None:
     existing = db.query(Task).filter(Task.campaignId == campaign.id).count()
     if existing > 0:
         return
-    if campaign.latitude is None or campaign.longitude is None:
-        raise HTTPException(status_code=400, detail="Campaign needs center coordinates")
-
-    radius = campaign_radius_km(campaign)
-    points = random_points_in_radius(
-        campaign.latitude,
-        campaign.longitude,
-        radius,
-        campaign.totalTasks,
-        seed=int(campaign.id.int % (2**31)),
-    )
+    # A task has no location until a photo is captured for it.
     now = datetime.utcnow()
-    for i, (lat, lng) in enumerate(points, start=1):
+    for i in range(1, campaign.totalTasks + 1):
         ex = executors[(i - 1) % len(executors)]
         db.add(
             Task(
@@ -369,7 +358,6 @@ def _generate_tasks(db, campaign: Campaign, executors: list[User]) -> None:
                 assignedAt=now,
                 metadata_={
                     "sequenceNumber": i,
-                    "target": {"latitude": lat, "longitude": lng},
                     "images": [],
                 },
                 flagged=False,
@@ -440,30 +428,16 @@ def _add_campaign_tasks(
         else:
             assign_pool = executors
 
-    if campaign.latitude is None or campaign.longitude is None:
-        raise HTTPException(status_code=400, detail="Campaign needs center coordinates")
-
-    radius = campaign_radius_km(campaign)
     start_seq = _max_task_sequence(db, campaign.id)
-    existing_count = db.query(Task).filter(Task.campaignId == campaign.id).count()
-    seed = int((campaign.id.int + existing_count + count) % (2**31))
-    points = random_points_in_radius(
-        campaign.latitude,
-        campaign.longitude,
-        radius,
-        count,
-        seed=seed,
-    )
     now = datetime.utcnow()
     created_ids: list[UUID] = []
-    for i, (lat, lng) in enumerate(points, start=1):
+    for i in range(1, count + 1):
         seq = start_seq + i
         ex = assign_pool[(seq - 1) % len(assign_pool)]
         task_id = uuid4()
         created_ids.append(task_id)
         meta: dict = {
             "sequenceNumber": seq,
-            "target": {"latitude": lat, "longitude": lng},
             "images": [],
         }
         if manager_owned:
